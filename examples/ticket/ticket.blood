@@ -1,0 +1,63 @@
+/// Prints a sample ticket. `ticket 192.168.1.50:9100` sends it to a network printer; with no address the bytes go to
+/// standard output, so `ticket > /dev/usb/lp0` prints on a USB one.
+namespace ticket
+
+pub fn sample() -> Vec<u8> fails { escpos.Error } {
+    let t = escpos.Ticket.new(escpos.Options.mm80())
+    t.align(.Center)
+    t.image(logo()?)?
+    t.size(2, 2)?
+    t.line("CAFÉ IRUÑA")
+    t.size(1, 1)?
+    t.line("Plaza Mayor 1, Bilbao")
+    t.feed(1)
+    t.align(.Left)
+    t.row("2 Café con leche", "3,60 €")
+    t.row("1 Tostada con tomate, aceite de oliva y jamón ibérico", "4,50 €")
+    t.row("1 Zumo de naranja", "3,20 €")
+    t.rule()
+    t.bold(true)
+    t.size(2, 1)?
+    t.row("TOTAL", "11,30 €")
+    t.size(1, 1)?
+    t.bold(false)
+    t.feed(1)
+    t.align(.Center)
+    t.wrapped("¡Gracias por su visita! Conserve este ticket para cualquier cambio.")
+    t.qr("https://example.com/t/000123", module: 6)?
+    t.feed(1)
+    t.barcode(.Ean13, "400638133393", .{})?
+    t.cut(.Partial)
+    t.finish()
+}
+
+/// A disc shaded from dark to light, to show how grey prints.
+priv fn logo() -> escpos.Bitmap fails { escpos.Error } {
+    let side: u64 = 96
+    let gray = Vec.with_capacity<u8>(side * side)
+    for y in 0..side {
+        for x in 0..side {
+            let dx = (2 * x + 1).to_i64() - side.to_i64()
+            let dy = (2 * y + 1).to_i64() - side.to_i64()
+            let inside = dx * dx + dy * dy < (side * side).to_i64()
+            gray.push(if inside { (x * 2 + 20).to_u8() } else { 255 })
+        }
+    }
+    escpos.Bitmap.from_gray(side, side, gray, .Diffuse)?
+}
+
+pub fn main() -> () fails { std.sys.IoError, std.Malformed, escpos.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let bytes = sample()?
+        if args.is_empty() {
+            std.sys.Stdio.write_out(bytes)?
+            return
+        }
+        let address = std.sys.SocketAddr.parse(args[0])?
+        let printer = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move printer)
+        std.sys.Net.send(printer, bytes)?
+        std.sys.Net.shutdown_write(printer)?
+    }
+}

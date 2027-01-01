@@ -1,0 +1,54 @@
+namespace escpos
+
+/// A question the printer answers at once with one byte, even while it is busy or offline.
+@derive(Copy, Eq, Show)
+pub enum Query { Printer, Offline, Paper }
+
+/// The bytes to send for `q`.
+pub fn Query.bytes(q: Query) -> [u8; 3] {
+    [0x10, 0x04, match q { .Printer => 1u8, .Offline => 2, .Paper => 4 }]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrinterStatus {
+    pub online: bool
+    /// The level of the drawer sensor. Whether it means open or closed depends on the drawer.
+    pub drawer_high: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct OfflineStatus {
+    pub cover_open: bool
+    pub feeding: bool
+    pub paper_end: bool
+    pub error: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Paper { Ok, NearEnd, Out }
+
+/// Reads the answer to `Query.Printer`. `.None` means the byte is not such an answer.
+pub fn PrinterStatus.from_byte(b: u8) -> Option<PrinterStatus> {
+    if !is_status(b) { return .None }
+    .Some(PrinterStatus { online: b & 0x08 == 0, drawer_high: b & 0x04 != 0 })
+}
+
+/// Reads the answer to `Query.Offline`.
+pub fn OfflineStatus.from_byte(b: u8) -> Option<OfflineStatus> {
+    if !is_status(b) { return .None }
+    .Some(OfflineStatus {
+        cover_open: b & 0x04 != 0
+        feeding: b & 0x08 != 0
+        paper_end: b & 0x20 != 0
+        error: b & 0x40 != 0
+    })
+}
+
+/// Reads the answer to `Query.Paper`.
+pub fn Paper.from_byte(b: u8) -> Option<Paper> {
+    if !is_status(b) { return .None }
+    .Some(if b & 0x60 != 0 { .Out } else if b & 0x0c != 0 { .NearEnd } else { .Ok })
+}
+
+/// Every answer has bits 1 and 4 set, and bits 0 and 7 clear.
+priv fn is_status(b: u8) -> bool { b & 0x93 == 0x12 }

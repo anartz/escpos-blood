@@ -1,0 +1,6 @@
+/// Builds ESC/POS byte streams for receipt printers. It opens nothing and needs no capability: you send the bytes.
+Package {
+    name: "escpos"
+    version: "0.1.0"
+    caps: []
+}

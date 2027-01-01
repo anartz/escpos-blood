@@ -1,0 +1,6 @@
+Package {
+    name: "ticket"
+    entry: "ticket.main"
+    caps: [.Env, .Net, .Stdio]
+    deps: [Dep { name: "escpos", source: .Path { path: "../.." } }]
+}

@@ -1,0 +1,301 @@
+namespace escpos
+
+@derive(Copy, Eq, Show)
+pub enum Symbology {
+    /// 11 digits, or 12 with the check digit.
+    UpcA
+    /// 12 digits, or 13 with the check digit.
+    Ean13
+    /// 7 digits, or 8 with the check digit.
+    Ean8
+    /// Digits, capitals, space and `$%+-./`. The printer adds the `*` at each end.
+    Code39
+    /// An even number of digits.
+    Itf
+    /// Digits and `$+-./:`, between two letters from A to D.
+    Codabar
+    /// Any printable ASCII character.
+    Code128
+}
+
+/// Where the readable text of a barcode goes.
+@derive(Copy, Eq, Show)
+pub enum Caption { None, Above, Below, Both }
+
+@derive(Copy, Eq, Show)
+pub struct BarcodeOptions {
+    /// Height in dots, from 1. There are 8 dots to a millimetre.
+    pub height: u8 = 80
+    /// Width of the thinnest bar, from 2 to 6.
+    pub module: u8 = 2
+    pub caption: Caption = .Below
+}
+
+/// Prints `data` as a barcode. Missing check digits are added, and wrong ones refused.
+pub fn Ticket.barcode(mut t: Ticket, kind: Symbology, data: str, options: BarcodeOptions) fails { Error } {
+    if options.height == 0 || options.module < 2 || options.module > 6 { fail Error.BadSize }
+    let bytes = barcode_bytes(kind, data)?
+    if modules(kind, data.len()) is .Some(n) {
+        let need = n * options.module.to_u64()
+        if need > t.options.dots { fail Error.TooWide { need, have: t.options.dots } }
+    }
+    end_line(mut t)
+    t.out.push_bytes([0x1d, 'H', match options.caption { .None => 0u8, .Above => 1, .Below => 2, .Both => 3 }])
+    t.out.push_bytes([0x1d, 'h', options.height, 0x1d, 'w', options.module])
+    let number: u8 = match kind {
+        .UpcA => 65
+        .Ean13 => 67
+        .Ean8 => 68
+        .Code39 => 69
+        .Itf => 70
+        .Codabar => 71
+        .Code128 => 73
+    }
+    t.out.push_bytes([0x1d, 'k', number, bytes.len().to_u8()])
+    t.out.push_bytes(bytes)
+}
+
+/// Width in modules, where it does not depend on the printer's own ratio of thick to thin bars.
+priv fn modules(kind: Symbology, len: u64) -> Option<u64> {
+    match kind {
+        .UpcA | .Ean13 => .Some(95)
+        .Ean8 => .Some(67)
+        // A start code, the characters, a check character of 11 modules each, and a stop of 13.
+        .Code128 => .Some(11 * (len + 2) + 13)
+        .Code39 | .Itf | .Codabar => .None
+    }
+}
+
+priv fn barcode_bytes(kind: Symbology, data: str) -> Vec<u8> fails { Error } {
+    match kind {
+        .UpcA => with_check_digit(data, 11)?
+        .Ean13 => with_check_digit(data, 12)?
+        .Ean8 => with_check_digit(data, 7)?
+        .Code39 => {
+            check_len(data.len(), 1, 255)?
+            for i in 0..data.len() {
+                let c = data.byte(i)
+                if !(is_digit(c) || (c >= 'A' && c <= 'Z') || is_one_of(" $%+-./", c)) {
+                    fail Error.BadCharacter { at: i }
+                }
+            }
+            std.bytes.of_str(data)
+        }
+        .Itf => {
+            check_len(data.len(), 2, 254)?
+            check_digits(data)?
+            if data.len() % 2 != 0 { fail Error.BadLength { len: data.len() } }
+            std.bytes.of_str(data)
+        }
+        .Codabar => {
+            check_len(data.len(), 2, 255)?
+            let last = data.len() - 1
+            for i in 0..data.len() {
+                let c = data.byte(i)
+                let ok = if i == 0 || i == last { c >= 'A' && c <= 'D' } else { is_digit(c) || is_one_of("$+-./:", c) }
+                if !ok { fail Error.BadCharacter { at: i } }
+            }
+            std.bytes.of_str(data)
+        }
+        .Code128 => {
+            if data.is_empty() { fail Error.BadLength { len: 0 } }
+            // `{B` picks code set B; a `{` in the data is written twice.
+            let out: Vec<u8> = ['{', 'B']
+            for i in 0..data.len() {
+                let c = data.byte(i)
+                if c < 0x20 || c > 0x7e { fail Error.BadCharacter { at: i } }
+                out.push(c)
+                if c == '{' { out.push('{') }
+            }
+            if out.len() > 255 { fail Error.BadLength { len: data.len() } }
+            out
+        }
+    }
+}
+
+priv fn is_one_of(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn check_len(len: u64, least: u64, most: u64) fails { Error } {
+    if len < least || len > most { fail Error.BadLength { len } }
+}
+
+priv fn check_digits(data: str) fails { Error } {
+    for i in 0..data.len() {
+        if !is_digit(data.byte(i)) { fail Error.BadCharacter { at: i } }
+    }
+}
+
+/// `data` with its check digit, which is added if only the `n` digits before it are there.
+priv fn with_check_digit(data: str, n: u64) -> Vec<u8> fails { Error } {
+    check_len(data.len(), n, n + 1)?
+    check_digits(data)?
+    let sum: u64 = 0
+    for i in 0..n {
+        let digit = (data.byte(i) - '0').to_u64()
+        // Weights are 3, 1, 3 ... counted back from the digit next to the check digit.
+        sum += if (n - i) % 2 == 1 { digit * 3 } else { digit }
+    }
+    let expected = ((10 - sum % 10) % 10).to_u8()
+    let out = std.bytes.of_str(data)
+    if data.len() == n {
+        out.push('0' + expected)
+    } else if out[n] != '0' + expected {
+        fail Error.BadCheckDigit { expected }
+    }
+    out
+}
+
+/// How much of a QR code can be damaged and still read: about 7, 15, 25 or 30 percent.
+@derive(Copy, Eq, Show)
+pub enum Recovery { Low, Medium, Quartile, High }
+
+@derive(Copy, Eq, Show)
+pub struct QrOptions {
+    /// Dots per square, from 1 to 16.
+    pub module: u8 = 6
+    pub recovery: Recovery = .Medium
+}
+
+/// Prints `data` as a QR code drawn by the printer. Takes up to 2953 bytes at `.Low` and 1273 at `.High`.
+pub fn Ticket.qr(mut t: Ticket, data: str, options: QrOptions) fails { Error } {
+    if options.module < 1 || options.module > 16 { fail Error.BadSize }
+    let recovery = match options.recovery { .Low => 0u64, .Medium => 1, .Quartile => 2, .High => 3 }
+    let side = qr_side(data.len(), recovery)?
+    let need = side * options.module.to_u64()
+    if need > t.options.dots { fail Error.TooWide { need, have: t.options.dots } }
+    end_line(mut t)
+    t.out.push_bytes([0x1d, '(', 'k', 4, 0, 49, 65, 50, 0])
+    t.out.push_bytes([0x1d, '(', 'k', 3, 0, 49, 67, options.module])
+    t.out.push_bytes([0x1d, '(', 'k', 3, 0, 49, 69, 48 + recovery.to_u8()])
+    t.out.push_bytes([0x1d, '(', 'k'])
+    t.out.push_u16_le((data.len() + 3).to_u16())
+    t.out.push_bytes([49, 80, 48])
+    t.out.push_str(data)
+    t.out.push_bytes([0x1d, '(', 'k', 3, 0, 49, 81, 48])
+}
+
+/// Squares along one side of the smallest QR code that holds `len` bytes of any kind.
+priv fn qr_side(len: u64, recovery: u64) -> u64 fails { Error } {
+    if len == 0 { fail Error.BadLength { len } }
+    for v in 0..40 {
+        if QR_BYTES[v * 4 + recovery].to_u64() >= len { return 21 + 4 * v }
+    }
+    fail Error.BadLength { len }
+}
+
+/// Bytes that fit in versions 1 to 40, at each recovery level (ISO/IEC 18004, byte mode).
+priv const QR_BYTES: [u16; 160] = [
+    17, 14, 11, 7,
+    32, 26, 20, 14,
+    53, 42, 32, 24,
+    78, 62, 46, 34,
+    106, 84, 60, 44,
+    134, 106, 74, 58,
+    154, 122, 86, 64,
+    192, 152, 108, 84,
+    230, 180, 130, 98,
+    271, 213, 151, 119,
+    321, 251, 177, 137,
+    367, 287, 203, 155,
+    425, 331, 241, 177,
+    458, 362, 258, 194,
+    520, 412, 292, 220,
+    586, 450, 322, 250,
+    644, 504, 364, 280,
+    718, 560, 394, 310,
+    792, 624, 442, 338,
+    858, 666, 482, 382,
+    929, 711, 509, 403,
+    1003, 779, 565, 439,
+    1091, 857, 611, 461,
+    1171, 911, 661, 511,
+    1273, 997, 715, 535,
+    1367, 1059, 751, 593,
+    1465, 1125, 805, 625,
+    1528, 1190, 868, 658,
+    1628, 1264, 908, 698,
+    1732, 1370, 982, 742,
+    1840, 1452, 1030, 790,
+    1952, 1538, 1112, 842,
+    2068, 1628, 1168, 898,
+    2188, 1722, 1228, 958,
+    2303, 1809, 1283, 983,
+    2431, 1911, 1351, 1051,
+    2563, 1989, 1423, 1093,
+    2699, 2099, 1499, 1139,
+    2809, 2213, 1579, 1219,
+    2953, 2331, 1663, 1273,
+]
+
+/// Black and white pixels, one bit each: the top bit is the leftmost, and 1 is black.
+@derive(Eq)
+pub struct Bitmap {
+    priv width: u64
+    priv height: u64
+    priv bits: Vec<u8>
+}
+
+/// How shades of grey become dots.
+@derive(Copy, Eq, Show)
+pub enum Dither {
+    /// Darker than this is black. Good for logos and line art.
+    Threshold { below: u8 }
+    /// Floyd-Steinberg. Good for photos.
+    Diffuse
+}
+
+/// From one byte per pixel, row by row: 0 is black and 255 white.
+pub fn Bitmap.from_gray(width: u64, height: u64, gray: [u8], dither: Dither) -> Bitmap fails { Error } {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 || width * height != gray.len() { fail Error.BadImage }
+    let stride = (width + 7) / 8
+    let bits = Vec.filled<u8>(stride * height, 0)
+    // Errors carried into this row and the next, in sixteenths, with a spare cell at each end.
+    let here = Vec.filled<i32>(width + 2, 0)
+    let next = Vec.filled<i32>(width + 2, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let g = gray[y * width + x]
+            let black = match dither {
+                .Threshold(below) => g < below
+                .Diffuse => {
+                    let value = g.to_i32() + here[x + 1] / 16
+                    let black = value < 128
+                    let error = if black { value } else { value - 255 }
+                    here[x + 2] += error * 7
+                    next[x] += error * 3
+                    next[x + 1] += error * 5
+                    next[x + 2] += error
+                    black
+                }
+            }
+            if black { bits[y * stride + x / 8] |= 0x80u8 >> (x % 8).to_u8() }
+        }
+        std.mem.swap(mut here, mut next)
+        for cell in mut next { cell = 0 }
+    }
+    Bitmap { width, height, bits }
+}
+
+/// Prints an image. Resize it first if it is wider than the paper.
+pub fn Ticket.image(mut t: Ticket, image: Bitmap) fails { Error } {
+    if image.width > t.options.dots { fail Error.TooWide { need: image.width, have: t.options.dots } }
+    end_line(mut t)
+    let stride = (image.width + 7) / 8
+    let row: u64 = 0
+    // Small printers have small buffers, so send it in bands.
+    while row < image.height {
+        let rows = std.num.min(image.height - row, 128)
+        t.out.push_bytes([0x1d, 'v', '0', 0])
+        t.out.push_u16_le(stride.to_u16())
+        t.out.push_u16_le(rows.to_u16())
+        t.out.push_bytes(image.bits[row * stride..(row + rows) * stride])
+        row += rows
+    }
+}

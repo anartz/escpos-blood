@@ -1,0 +1,433 @@
+namespace escpos
+
+// A strict stand-in for a printer: it reads the bytes back as commands and stops at anything it does not know.
+// It shares no code with the library.
+struct Paper58 { lines: Vec<Vec<u8>>, events: Vec<str>, widest: u64 }
+
+fn simulate(b: [u8]) -> Result<Paper58, str> {
+    let lines: Vec<Vec<u8>> = []
+    let events: Vec<str> = []
+    let line: Vec<u8> = []
+    let wide: u64 = 1
+    let cell: u64 = 12
+    let used: u64 = 0
+    let widest: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c == '\n' {
+            lines.push(std.mem.take(mut line))
+            used = 0
+            at += 1
+            continue
+        }
+        if c >= 0x20 && c != 0x7f {
+            line.push(c)
+            used += wide * cell
+            widest = std.num.max(widest, used)
+            at += 1
+            continue
+        }
+        if at + 1 >= b.len() { return .Err("cut short") }
+        let op = b[at + 1]
+        // Length of the whole command, and a name for those with an effect beyond style.
+        let size: u64 = 0
+        if c == 0x1b && op == '@' {
+            size = 2
+            events.push("init")
+        } else if c == 0x1b && (op == 't' || op == 'E' || op == '-') {
+            size = 3
+        } else if c == 0x1b && (op == 'a' || op == 'd') {
+            if !line.is_empty() { return .Err("needs the start of a line") }
+            size = 3
+        } else if c == 0x1b && op == 'M' {
+            if at + 2 >= b.len() { return .Err("cut short") }
+            cell = if b[at + 2] == 1 { 9 } else { 12 }
+            size = 3
+        } else if c == 0x1b && op == 'p' {
+            size = 5
+            events.push("drawer")
+        } else if c == 0x1c && op == '.' {
+            size = 2
+        } else if c == 0x1d && op == '!' {
+            if at + 2 >= b.len() { return .Err("cut short") }
+            wide = (b[at + 2] / 16 + 1).to_u64()
+            size = 3
+        } else if c == 0x1d && (op == 'B' || op == 'H' || op == 'h' || op == 'w') {
+            size = 3
+        } else if c == 0x1d && op == 'V' {
+            if !line.is_empty() { return .Err("needs the start of a line") }
+            size = 4
+            events.push("cut")
+        } else if c == 0x1d && op == 'k' {
+            if at + 3 >= b.len() { return .Err("cut short") }
+            if !line.is_empty() { return .Err("needs the start of a line") }
+            size = 4 + b[at + 3].to_u64()
+            events.push("barcode")
+        } else if c == 0x1d && op == '(' {
+            if at + 4 >= b.len() || b[at + 2] != 'k' { return .Err("bad symbol command") }
+            size = 5 + b[at + 3].to_u64() + b[at + 4].to_u64() * 256
+            if at + 6 < b.len() && b[at + 6] == 81 { events.push("qr") }
+        } else if c == 0x1d && op == 'v' {
+            if at + 7 >= b.len() { return .Err("cut short") }
+            if !line.is_empty() { return .Err("needs the start of a line") }
+            let across = b[at + 4].to_u64() + b[at + 5].to_u64() * 256
+            let down = b[at + 6].to_u64() + b[at + 7].to_u64() * 256
+            size = 8 + across * down
+            events.push("image")
+        } else {
+            return .Err("unknown command $c $op")
+        }
+        if at + size > b.len() { return .Err("cut short") }
+        at += size
+    }
+    if !line.is_empty() { return .Err("line left open") }
+    .Ok(Paper58 { lines, events, widest })
+}
+
+fn printed(b: [u8]) -> Paper58 {
+    match move simulate(b) {
+        .Ok(p) => p
+        .Err(e) => {
+            dbg(e)
+            assert false
+            Paper58 { lines: [], events: [], widest: 0 }
+        }
+    }
+}
+
+/// The bytes after the five that `Ticket.new` writes.
+fn body(move t: Ticket) -> Vec<u8> { t.finish()[5..].to_vec() }
+
+fn fresh() -> Ticket { Ticket.new(Options.mm80()) }
+
+fn hex(b: [u8]) -> str {
+    let s = ""
+    for x in b { std.text.push_hex_u64(mut s, x.to_u64(), 2) }
+    s
+}
+
+test "starts by resetting the printer and choosing the code page" {
+    assert hex(fresh().finish()) == "1b401b7413"
+    let t = Ticket.new(Options { table: .Some(7), cancel_kanji: true, ..Options.mm58() })
+    assert hex(t.finish()) == "1b401c2e1b7407"
+}
+
+// Expected bytes in the next four tests come from python-escpos 3.1.
+test "styles match python-escpos" {
+    let t = fresh()
+    t.bold(true)
+    t.underline(.Thick)
+    t.invert(true)
+    t.align(.Right)
+    t.size(3, 2)?
+    t.font(.B)
+    assert hex(body(move t)) == "1b45011b2d021d42011b61021d21211b4d01"
+}
+
+test "barcodes match python-escpos" {
+    let cases: Vec<(Symbology, str, str)> = [
+        (.Ean13, "4006381333931", "6b430d34303036333831333333393331"),
+        (.Code39, "ABC-12", "6b45064142432d3132"),
+        (.Itf, "1234567890", "6b460a31323334353637383930"),
+        (.Codabar, "A123B", "6b47054131323342"),
+        (.Code128, "Ab{1", "6b49077b4241627b7b31"),
+    ]
+    for c in cases {
+        let t = fresh()
+        t.barcode(c.0, c.1, .{})?
+        assert hex(body(move t)) == "1d48021d68501d77021d${c.2}"
+    }
+}
+
+test "qr codes match python-escpos" {
+    let t = fresh()
+    t.qr("https://x.es/ñ", recovery: .Quartile)?
+    assert hex(body(move t)) == "1d286b0400314132001d286b03003143061d286b03003145321d286b120031503068747470733a2f2f782e65732fc3b11d286b0300315130"
+}
+
+test "images match python-escpos" {
+    let gray: Vec<u8> = []
+    for y in 0u64..5 {
+        for x in 0u64..13 { gray.push(if (x * 3 + y * 5) % 7 < 3 { 0 } else { 255 }) }
+    }
+    for how in [Dither.Threshold(128), Dither.Diffuse] {
+        let t = fresh()
+        t.image(Bitmap.from_gray(13, 5, gray, how)?)?
+        assert hex(body(move t)) == "1d76300002000500952852a02a50a54854a8"
+    }
+}
+
+test "accents and the euro sign" {
+    let t = fresh()
+    t.text("Año 5€ ç")
+    assert hex(body(move t)) == "41a46f2035d520870a"
+}
+
+test "check digits are added, and wrong ones refused" {
+    for c in [(Symbology.Ean13, "400638133393", "4006381333931"), (.UpcA, "03600029145", "036000291452"), (.Ean8, "7351353", "73513537")] {
+        assert barcode_bytes(c.0, c.1)?.to_str()? == c.2
+        assert barcode_bytes(c.0, c.2)?.to_str()? == c.2
+    }
+    assert (try barcode_bytes(.Ean13, "4006381333932")) == .Err(Error.BadCheckDigit { expected: 1 })
+}
+
+test "barcodes refuse what they cannot hold" {
+    let bad: Vec<(Symbology, str, Error)> = [
+        (.Ean13, "123", .BadLength { len: 3 }),
+        (.Ean13, "40063813339x", .BadCharacter { at: 11 }),
+        (.Code39, "abc", .BadCharacter { at: 0 }),
+        (.Code39, "", .BadLength { len: 0 }),
+        (.Itf, "123", .BadLength { len: 3 }),
+        (.Codabar, "1234", .BadCharacter { at: 0 }),
+        (.Codabar, "A1A2B", .BadCharacter { at: 2 }),
+        (.Code128, "", .BadLength { len: 0 }),
+        (.Code128, "a\x1bp", .BadCharacter { at: 1 }),
+        (.Code128, "ñ", .BadCharacter { at: 0 }),
+        (.Code128, "012345678901234567890123", .TooWide { need: 598, have: 576 }),
+    ]
+    for c in bad {
+        let t = fresh()
+        assert (try t.barcode(c.0, c.1, .{})) == .Err(c.2)
+        assert body(move t).is_empty()
+    }
+    let t = fresh()
+    assert (try t.barcode(.Ean8, "7351353", module: 1)) == .Err(.BadSize)
+    assert (try t.barcode(.Ean8, "7351353", height: 0)) == .Err(.BadSize)
+}
+
+test "qr codes refuse what does not fit" {
+    let t = fresh()
+    assert (try t.qr("", .{})) == .Err(.BadLength { len: 0 })
+    assert (try t.qr("a", module: 17)) == .Err(.BadSize)
+    // Version 40 is 177 squares a side.
+    let big = std.bytes.Bytes.new()
+    for _ in 0..2953 { big.push_byte('a') }
+    let most = big.to_str()?
+    assert (try t.qr(most, module: 4, recovery: .Low)) == .Err(.TooWide { need: 708, have: 576 })
+    assert (try t.qr(most, module: 3, recovery: .Low)).is_ok()
+    big.push_byte('a')
+    assert (try t.qr(big.to_str()?, module: 1, recovery: .Low)) == .Err(.BadLength { len: 2954 })
+}
+
+test "images refuse bad sizes" {
+    assert (try Bitmap.from_gray(2, 2, [0u8, 0, 0], .Diffuse)).is_err()
+    assert (try Bitmap.from_gray(0, 0, [], .Diffuse)).is_err()
+    assert (try Bitmap.from_gray(std.u64.MAX, 2, [0u8, 0], .Diffuse)).is_err()
+    let t = Ticket.new(Options.mm58())
+    let wide = Bitmap.from_gray(385, 1, Vec.filled<u8>(385, 0), .Diffuse)?
+    assert (try t.image(wide)) == .Err(.TooWide { need: 385, have: 384 })
+}
+
+test "a tall image goes out in bands" {
+    let t = fresh()
+    t.image(Bitmap.from_gray(8, 300, Vec.filled<u8>(2400, 0), .Diffuse)?)?
+    let p = printed(t.finish())
+    assert p.events == ["init", "image", "image", "image"]
+}
+
+test "image bands are at most 128 rows" {
+    let t = fresh()
+    t.image(Bitmap.from_gray(8, 129, Vec.filled<u8>(1032, 0), .Diffuse)?)?
+    let out = hex(body(move t))
+    assert out.starts_with("1d76300001008000ff") && out.ends_with("1d76300001000100ff")
+}
+
+test "the longest Code 128 is 253 characters" {
+    let t = Ticket.new(Options { dots: 100000, ..Options.mm80() })
+    let s = std.bytes.Bytes.new()
+    for _ in 0..253 { s.push_byte('a') }
+    assert (try t.barcode(.Code128, s.to_str()?, .{})).is_ok()
+    s.push_byte('a')
+    assert (try t.barcode(.Code128, s.to_str()?, .{})) == .Err(.BadLength { len: 254 })
+}
+
+test "commands that need the start of a line end the open one" {
+    for i in 0u64..8 {
+        let t = fresh()
+        t.text("abc")
+        match i {
+            0 => t.align(.Center)
+            1 => t.cut(.Full)
+            2 => t.feed(2)
+            3 => t.barcode(.Ean8, "7351353", .{})?
+            4 => t.qr("x", .{})?
+            5 => t.image(Bitmap.from_gray(1, 1, [0u8], .Diffuse)?)?
+            6 => t.rule()
+            _ => t.row("a", "b")
+        }
+        assert hex(body(move t)).starts_with("6162630a")
+    }
+}
+
+test "sizes outside 1 to 8 are refused" {
+    let t = fresh()
+    for s in [(0u8, 1u8), (1, 0), (9, 1), (1, 9), (255, 255)] { assert (try t.size(s.0, s.1)) == .Err(.BadSize) }
+    assert body(move t).is_empty()
+}
+
+fn lines_of(move t: Ticket) -> Vec<str> {
+    let p = printed(t.finish())
+    [std.text.from_utf8_lossy(l) for l in p.lines]
+}
+
+test "rows line up, and long ones wrap" {
+    let t = Ticket.new(Options { columns: 20, ..Options.mm58() })
+    t.row("Cafe", "1.20")
+    t.row("Tostada con tomate y jamon", "3.50")
+    t.row("x", "a very long right hand side")
+    t.row("", "9\n99")
+    assert lines_of(move t) == [
+        "Cafe            1.20",
+        "Tostada con",
+        "tomate y jamon  3.50",
+        "x",
+        "   a very long right",
+        "           hand side",
+        "                9 99",
+    ]
+}
+
+test "wrapping keeps blank lines and splits long words" {
+    let t = Ticket.new(Options { columns: 5, ..Options.mm58() })
+    t.wrapped("ab cd ef\n\nabcdefghijkl  m\n")
+    t.wrapped("123456")
+    t.wrapped("12345 ")
+    t.wrapped("")
+    assert lines_of(move t) == ["ab cd", "ef", "", "abcde", "fghij", "kl  m", "12345", "6", "12345", ""]
+}
+
+test "a line can hold fewer characters when they are wider" {
+    let t = fresh()
+    assert t.columns() == 48
+    t.size(2, 1)?
+    assert t.columns() == 24
+    t.font(.B)
+    assert t.columns() == 32
+    t.rule()
+    assert printed(t.finish()).widest == 576
+}
+
+test "text cannot open the drawer" {
+    let t = fresh()
+    t.line("Ana\x1bp\x002\x7f")
+    t.row("\x1d(k\x1b@", "\x10\x14\x01\x00\x01")
+    t.wrapped("\x1dV\x00 \x1bp0")
+    assert printed(t.finish()).events == ["init"]
+}
+
+test "every code page maps each byte to one character and back" {
+    for page in [CodePage.PC437, .PC850, .PC852, .PC858, .PC860, .PC863, .PC865, .PC866, .WPC1252] {
+        let seen: u64 = 0
+        for u in 0u32..0x2600 {
+            if u >= 0xd800 { break }
+            let b = page.encode_char(std.text.Char(u))
+            if u < 0x20 || (u >= 0x7f && u < 0xa0) { assert b == .None }
+            if b is .Some(x) {
+                seen += 1
+                assert x >= 0x20 && x != 0x7f
+                if u < 0x80 { assert x.to_u32() == u } else { assert x >= 0x80 }
+            }
+        }
+        // 95 of ASCII and 128 more, or 123 in Windows 1252, which leaves five bytes unused.
+        assert seen == if page == .WPC1252 { 95 + 123 } else { 95 + 128 }
+    }
+}
+
+test "status answers" {
+    assert hex(Query.Paper.bytes()) == "100404"
+    assert PrinterStatus.from_byte(0x12) == .Some(PrinterStatus { online: true, drawer_high: false })
+    assert PrinterStatus.from_byte(0x1e) == .Some(PrinterStatus { online: false, drawer_high: true })
+    assert OfflineStatus.from_byte(0x36) == .Some(OfflineStatus { cover_open: true, feeding: false, paper_end: true, error: false })
+    assert Paper.from_byte(0x12) == .Some(.Ok)
+    assert Paper.from_byte(0x1e) == .Some(.NearEnd)
+    assert Paper.from_byte(0x72) == .Some(.Out)
+    // Of the 256 bytes, 16 have the fixed bits of an answer.
+    let valid: u64 = 0
+    for b in 0u64..256 { if Paper.from_byte(b.to_u8()) is .Some(_) { valid += 1 } }
+    assert valid == 16
+}
+
+// Random tickets from random text. Whatever the text, the printer sees only the commands that were asked for, no line
+// is wider than the paper, and a refused call leaves no trace.
+test "no text can become a command" (_seed: u64, mut t: std.Tape) {
+    let options = if t.bool() { Options.mm58() } else { Options.mm80() }
+    let k = Ticket.new(options)
+    let want: Vec<str> = ["init"]
+    for _ in 0..t.pick(12) {
+        let a = hostile(mut t)
+        let b = hostile(mut t)
+        match t.pick(12) {
+            0 => k.wrapped(a)
+            1 => k.row(a, b)
+            2 => {
+                if (try k.size(t.pick(10).to_u8(), t.pick(10).to_u8())).is_ok() {}
+            }
+            3 => k.font(if t.bool() { .A } else { .B })
+            4 => {
+                if (try k.qr(a, module: t.pick(18).to_u8())).is_ok() { want.push("qr") }
+            }
+            5 => {
+                let kind: Symbology = match t.pick(7) { 0 => Symbology.UpcA, 1 => .Ean13, 2 => .Ean8, 3 => .Code39, 4 => .Itf, 5 => .Codabar, _ => .Code128 }
+                let data = if t.bool() { a.clone() } else { "${t.pick_any()}" }
+                if (try k.barcode(kind, data, .{})).is_ok() { want.push("barcode") }
+            }
+            6 => {
+                k.cut(.Partial)
+                want.push("cut")
+            }
+            7 => k.align(.Center)
+            8 => k.rule()
+            9 => k.feed(t.pick(256).to_u8())
+            10 => {
+                k.open_drawer(.Pin2)
+                want.push("drawer")
+            }
+            _ => {
+                // `line` does not wrap, so keep it short enough to check widths.
+                k.line("")
+                k.row("", b)
+            }
+        }
+    }
+    let p = printed(k.finish())
+    assert p.events == want
+    assert p.widest <= options.dots
+}
+
+// `text` and `line` never wrap, so here only the commands count.
+test "no text can become a command in an open line" (_seed: u64, mut t: std.Tape) {
+    let k = fresh()
+    for _ in 0..t.pick(8) { if t.bool() { k.text(hostile(mut t)) } else { k.line(hostile(mut t)) } }
+    assert printed(k.finish()).events == ["init"]
+}
+
+test "any picture prints whole, with no dots past its edge" (_seed: u64, mut t: std.Tape) {
+    let width = 1 + t.pick(40)
+    let height = 1 + t.pick(20)
+    let gray = [t.pick(256).to_u8() for _ in 0..width * height]
+    let how: Dither = if t.bool() { .Diffuse } else { .Threshold(t.pick(256).to_u8()) }
+    let b = Bitmap.from_gray(width, height, gray, how)?
+    let stride = (width + 7) / 8
+    assert b.bits.len() == stride * height
+    for y in 0..height {
+        for x in width..stride * 8 { assert b.bits[y * stride + x / 8] & (0x80u8 >> (x % 8).to_u8()) == 0 }
+    }
+    let k = fresh()
+    k.image(b)?
+    assert printed(k.finish()).events == ["init", "image"]
+}
+
+fn hostile(mut t: std.Tape) -> str {
+    let s = ""
+    for _ in 0..t.pick(90) {
+        let c: u32 = match t.pick(5) {
+            0 => t.pick(0x20).to_u32()
+            1 => [0x1bu32, 0x1d, 0x1c, 0x10, 0x7f, 0x9b, '\n', '@', 'p', 'V', 'k', '('][t.pick(12)]
+            2 => t.pick(0x3000).to_u32()
+            _ => 0x20 + t.pick(0x5f).to_u32()
+        }
+        std.text.push_char(mut s, std.text.Char(c))
+    }
+    s
+}

@@ -1,0 +1,273 @@
+namespace escpos
+
+/// Why a command was refused. Nothing is added to the ticket when a call fails.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A size, height or module width outside the range printers accept.
+    BadSize
+    /// Byte `at` of the barcode text cannot be printed in that symbology.
+    BadCharacter { at: u64 }
+    /// The symbology does not take this many characters.
+    BadLength { len: u64 }
+    /// The last digit should have been `expected`.
+    BadCheckDigit { expected: u8 }
+    /// The symbol or image needs `need` dots and the paper has `have`. Printers skip or cut those without a word.
+    TooWide { need: u64, have: u64 }
+    /// The pixels do not match the width and height, or there are none.
+    BadImage
+}
+
+/// What the printer and its paper can do. Start from `Options.mm80()` or `Options.mm58()`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Characters per line in font A.
+    pub columns: u64 = 48
+    /// Characters per line in font B.
+    pub columns_b: u64 = 64
+    /// Printable dots per line.
+    pub dots: u64 = 576
+    pub code_page: CodePage = .PC858
+    /// The `ESC t` number for `code_page`, if this printer does not use Epson's.
+    pub table: Option<u8> = .None
+    /// Sends `FS .` first. Turn it on for printers that show Chinese characters instead of accents.
+    pub cancel_kanji: bool = false
+}
+
+/// 80 mm paper: 48 columns, 576 dots.
+pub fn Options.mm80() -> Options { Options {} }
+
+/// 58 mm paper: 32 columns, 384 dots.
+pub fn Options.mm58() -> Options { Options { columns: 32, columns_b: 42, dots: 384 } }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// Font A is 12 dots wide and font B 9.
+@derive(Copy, Eq, Show)
+pub enum Font { A, B }
+
+@derive(Copy, Eq, Show)
+pub enum Underline { Off, Thin, Thick }
+
+@derive(Copy, Eq, Show)
+pub enum Cut { Full, Partial }
+
+/// Which pin of the drawer connector gets the pulse. Most drawers use `Pin2`.
+@derive(Copy, Eq, Show)
+pub enum Drawer { Pin2, Pin5 }
+
+/// A ticket being written. Add to it, then take the bytes with `finish`.
+pub struct Ticket {
+    priv out: std.bytes.Bytes
+    priv options: Options
+    priv font: Font
+    priv wide: u64
+    priv line_open: bool
+}
+
+/// Starts a ticket: resets the printer and selects the code page.
+pub fn Ticket.new(options: Options) -> Ticket {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes([0x1b, '@'])
+    if options.cancel_kanji { out.push_bytes([0x1c, '.']) }
+    out.push_bytes([0x1b, 't', options.table ?? options.code_page.number()])
+    Ticket { out: move out, options, font: .A, wide: 1, line_open: false }
+}
+
+/// The finished bytes, ready to send. Ends the last line if it was still open.
+pub fn Ticket.finish(move t: Ticket) -> Vec<u8> {
+    end_line(mut t)
+    let Ticket { out, .. } = move t
+    out.into_vec()
+}
+
+/// How many characters fit on a line with the current font and width.
+pub fn Ticket.columns(t: Ticket) -> u64 {
+    let full = match t.font { .A => t.options.columns, .B => t.options.columns_b }
+    std.num.max(full / t.wide, 1)
+}
+
+/// Adds `s` as it is. `\n` ends the line, a tab becomes a space, and `\r` is dropped. Any other control character, and
+/// any character the code page lacks, becomes `?`, so text from outside can never act as a printer command.
+pub fn Ticket.text(mut t: Ticket, s: str) {
+    let bytes = encode(t.options.code_page, s)
+    if bytes.is_empty() { return }
+    t.out.push_bytes(bytes)
+    t.line_open = bytes[bytes.len() - 1] != '\n'
+}
+
+/// `text`, then the end of the line.
+pub fn Ticket.line(mut t: Ticket, s: str) {
+    t.text(s)
+    t.out.push_byte('\n')
+    t.line_open = false
+}
+
+/// Starts a new line and prints `s` broken between words to fit. Words longer than a line are split.
+pub fn Ticket.wrapped(mut t: Ticket, s: str) {
+    end_line(mut t)
+    let bytes = encode(t.options.code_page, s)
+    let width = t.columns()
+    for span in wrap(bytes, width) {
+        t.out.push_bytes(bytes[span.0..span.1])
+        t.out.push_byte('\n')
+    }
+}
+
+/// A line with `left` at the start and `right` at the end, such as an item and its price. A `left` that does not fit
+/// wraps, and `right` goes on its last line. Line breaks inside `right` become spaces.
+pub fn Ticket.row(mut t: Ticket, left: str, right: str) {
+    end_line(mut t)
+    let width = t.columns()
+    let l = encode(t.options.code_page, left)
+    let r = encode(t.options.code_page, right)
+    for c in mut r { if c == '\n' { c = ' ' } }
+    // `right` and a space leave no room for a readable `left`: give each its own lines.
+    if r.len() + 2 > width {
+        for span in wrap(l, width) {
+            t.out.push_bytes(l[span.0..span.1])
+            t.out.push_byte('\n')
+        }
+        for span in wrap(r, width) {
+            pad(mut t, width - (span.1 - span.0))
+            t.out.push_bytes(r[span.0..span.1])
+            t.out.push_byte('\n')
+        }
+        return
+    }
+    let spans = wrap(l, width - r.len() - 1)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        t.out.push_bytes(l[span.0..span.1])
+        if i + 1 == spans.len() {
+            pad(mut t, width - (span.1 - span.0) - r.len())
+            t.out.push_bytes(r)
+        }
+        t.out.push_byte('\n')
+    }
+}
+
+/// A full line of dashes.
+pub fn Ticket.rule(mut t: Ticket) {
+    end_line(mut t)
+    for _ in 0..t.columns() { t.out.push_byte('-') }
+    t.out.push_byte('\n')
+}
+
+/// Ends the open line, if any, and feeds `lines` more.
+pub fn Ticket.feed(mut t: Ticket, lines: u8) {
+    end_line(mut t)
+    if lines > 0 { t.out.push_bytes([0x1b, 'd', lines]) }
+}
+
+/// Aligns what follows. Printers only change this at the start of a line, so it ends the open one.
+pub fn Ticket.align(mut t: Ticket, align: Align) {
+    end_line(mut t)
+    t.out.push_bytes([0x1b, 'a', match align { .Left => 0u8, .Center => 1, .Right => 2 }])
+}
+
+pub fn Ticket.bold(mut t: Ticket, on: bool) {
+    t.out.push_bytes([0x1b, 'E', flag(on)])
+}
+
+pub fn Ticket.underline(mut t: Ticket, style: Underline) {
+    t.out.push_bytes([0x1b, '-', match style { .Off => 0u8, .Thin => 1, .Thick => 2 }])
+}
+
+/// White text on black.
+pub fn Ticket.invert(mut t: Ticket, on: bool) {
+    t.out.push_bytes([0x1d, 'B', flag(on)])
+}
+
+pub fn Ticket.font(mut t: Ticket, font: Font) {
+    t.font = font
+    t.out.push_bytes([0x1b, 'M', match font { .A => 0u8, .B => 1 }])
+}
+
+/// Makes characters `width` and `height` times larger, each from 1 to 8.
+pub fn Ticket.size(mut t: Ticket, width: u8, height: u8) fails { Error } {
+    if width < 1 || width > 8 || height < 1 || height > 8 { fail Error.BadSize }
+    t.wide = width.to_u64()
+    t.out.push_bytes([0x1d, '!', (width - 1) * 16 + (height - 1)])
+}
+
+/// Feeds the paper past the blade and cuts it. Printers without a cutter ignore this.
+pub fn Ticket.cut(mut t: Ticket, cut: Cut) {
+    end_line(mut t)
+    t.out.push_bytes([0x1d, 'V', match cut { .Full => 65u8, .Partial => 66 }, 0])
+}
+
+/// Opens a cash drawer wired to the printer, with a pulse of 100 ms.
+pub fn Ticket.open_drawer(mut t: Ticket, drawer: Drawer) {
+    t.out.push_bytes([0x1b, 'p', match drawer { .Pin2 => 0u8, .Pin5 => 1 }, 50, 250])
+}
+
+/// Adds bytes untouched, for commands this package lacks. Never pass text from outside here.
+pub fn Ticket.raw(mut t: Ticket, bytes: [u8]) {
+    t.out.push_bytes(bytes)
+}
+
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+priv fn end_line(mut t: Ticket) {
+    if t.line_open {
+        t.out.push_byte('\n')
+        t.line_open = false
+    }
+}
+
+priv fn pad(mut t: Ticket, n: u64) {
+    for _ in 0..n { t.out.push_byte(' ') }
+}
+
+/// `s` in `page`, one byte per character, with only `\n` left of the control characters.
+priv fn encode(page: CodePage, s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '\r' { continue }
+        if u == '\n' {
+            out.push('\n')
+        } else if u == '\t' || u == 0xa0 {
+            out.push(' ')
+        } else {
+            out.push(page.encode_char(c) ?? '?')
+        }
+    }
+    out
+}
+
+/// The `(from, to)` of each line of `b`, none wider than `width`. Spaces around a break are left out.
+priv fn wrap(b: [u8], width: u64) -> Vec<(u64, u64)> {
+    let lines: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while true {
+        let stop = at
+        while stop < b.len() && b[stop] != '\n' { stop += 1 }
+        wrap_line(b, at, stop, width, mut lines)
+        // A final `\n` ends the last line; it does not start an empty one.
+        if stop + 1 >= b.len() { break }
+        at = stop + 1
+    }
+    lines
+}
+
+priv fn wrap_line(b: [u8], from: u64, stop: u64, width: u64, mut lines: Vec<(u64, u64)>) {
+    let at = from
+    while stop - at > width {
+        // A break can fall on the space just past the last column.
+        let cut = at + width
+        while cut > at && b[cut] != ' ' { cut -= 1 }
+        if cut == at {
+            lines.push((at, at + width))
+            at += width
+            continue
+        }
+        let end = cut
+        while end > at && b[end - 1] == ' ' { end -= 1 }
+        if end > at { lines.push((at, end)) }
+        at = cut
+        while at < stop && b[at] == ' ' { at += 1 }
+    }
+    if at < stop || at == from { lines.push((at, stop)) }
+}
